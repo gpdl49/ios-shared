@@ -1,0 +1,260 @@
+name: Shared iOS release
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Caller-relative Xcode project path
+        required: true
+        type: string
+      scheme:
+        required: true
+        type: string
+      xcodegen-version:
+        description: Exact XcodeGen version, or empty for a checked-in project
+        type: string
+      runner-profile:
+        description: hosted or centerpoint
+        required: true
+        type: string
+      mode:
+        description: verify-unsigned, verify-signed or upload
+        required: true
+        type: string
+      release-driver:
+        description: Caller-relative executable release driver
+        required: true
+        type: string
+      bundle-id:
+        description: Bundle identifier of the top-level app
+        required: true
+        type: string
+      export-options:
+        description: Caller-relative export options plist, required for signed modes
+        type: string
+      build-number:
+        description: Numeric build number allocated by the caller
+        required: true
+        type: string
+      ios-development-team:
+        description: Override the caller's IOS_DEVELOPMENT_TEAM variable
+        type: string
+      ios-oidc-client-id:
+        description: Override the caller's IOS_OIDC_CLIENT_ID variable
+        type: string
+    secrets:
+      ASC_KEY_ID:
+        required: false
+      ASC_ISSUER_ID:
+        required: false
+      ASC_KEY_P8:
+        required: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  IOS_PROJECT: ${{ inputs.project }}
+  IOS_SCHEME: ${{ inputs.scheme }}
+  IOS_RELEASE_DRIVER: ${{ inputs.release-driver }}
+  IOS_RELEASE_MODE: ${{ inputs.mode }}
+  IOS_BUILD_NUMBER: ${{ inputs.build-number }}
+  IOS_BUNDLE_ID: ${{ inputs.bundle-id }}
+  IOS_DEVELOPMENT_TEAM: ${{ inputs.ios-development-team || vars.IOS_DEVELOPMENT_TEAM }}
+  IOS_OIDC_CLIENT_ID: ${{ inputs.ios-oidc-client-id || vars.IOS_OIDC_CLIENT_ID }}
+
+jobs:
+  reject:
+    name: Reject invalid release request
+    if: >-
+      ${{ (inputs.runner-profile != 'hosted' &&
+           (inputs.runner-profile != 'centerpoint' || github.repository != 'gpdl49/homestacks')) ||
+          (inputs.mode != 'verify-unsigned' && inputs.mode != 'verify-signed' && inputs.mode != 'upload') ||
+          (inputs.mode != 'verify-unsigned' &&
+           (github.ref != 'refs/heads/main' || !github.ref_protected ||
+            (github.event_name != 'push' && github.event_name != 'workflow_dispatch'))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: |
+          echo "::error::Use a supported runner and release mode. Signed modes require a protected main push or dispatch."
+          exit 1
+
+  unsigned:
+    name: Verify unsigned archive
+    if: >-
+      ${{ inputs.mode == 'verify-unsigned' &&
+          (inputs.runner-profile == 'hosted' ||
+           (inputs.runner-profile == 'centerpoint' && github.repository == 'gpdl49/homestacks')) }}
+    runs-on: &ios-runner ${{ inputs.runner-profile == 'centerpoint' && 'centerpoint-ios' || 'xcode-27' }}
+    timeout-minutes: 45
+    steps:
+      - &check-xcode
+        name: Check Xcode and release inputs
+        run: |
+          case "$IOS_RELEASE_MODE" in
+            verify-unsigned) ;;
+            verify-signed|upload) [[ "$GITHUB_REF" == refs/heads/main ]] ;;
+            *) echo "::error::Unsupported release mode."; exit 1 ;;
+          esac
+          xcode_version=$(xcodebuild -version)
+          echo "$xcode_version"
+          [[ "${xcode_version%%$'\n'*}" == 'Xcode 27.2' ]]
+          [[ "$(xcrun --sdk iphoneos --show-sdk-version)" == 27.2 ]]
+          [[ "$IOS_BUILD_NUMBER" =~ ^[0-9]+$ ]]
+          [[ -n "$IOS_PROJECT" && -n "$IOS_SCHEME" && -n "$IOS_RELEASE_DRIVER" && -n "$IOS_BUNDLE_ID" ]]
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &setup-mise
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        if: inputs.xcodegen-version != ''
+        with:
+          install: false
+      - &generate
+        name: Generate Xcode project
+        if: inputs.xcodegen-version != ''
+        env:
+          XCODEGEN_VERSION: ${{ inputs.xcodegen-version }}
+        run: |
+          [[ "$XCODEGEN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          cd -- "$(dirname -- "$IOS_PROJECT")"
+          mise install "xcodegen@$XCODEGEN_VERSION"
+          mise exec "xcodegen@$XCODEGEN_VERSION" -- xcodegen generate
+      - &create-workspace
+        name: Create temporary archive directory
+        id: workspace
+        run: |
+          directory=$(mktemp -d "$RUNNER_TEMP/ios-release.XXXXXXXX")
+          printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
+      - name: Archive without signing
+        env:
+          RELEASE_DIRECTORY: ${{ steps.workspace.outputs.directory }}
+        run: |
+          "./$IOS_RELEASE_DRIVER" archive "$IOS_RELEASE_MODE" "$RELEASE_DIRECTORY/App.xcarchive" "$IOS_BUILD_NUMBER"
+          test -d "$RELEASE_DIRECTORY/App.xcarchive"
+      - &cleanup
+        name: Remove temporary release files
+        if: always() && steps.workspace.outputs.directory != ''
+        env:
+          RELEASE_DIRECTORY: ${{ steps.workspace.outputs.directory }}
+        run: rm -rf -- "$RELEASE_DIRECTORY"
+
+  signed:
+    name: Export signed IPA
+    if: >-
+      ${{ (inputs.mode == 'verify-signed' || inputs.mode == 'upload') &&
+          github.ref == 'refs/heads/main' && github.ref_protected &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          (inputs.runner-profile == 'hosted' ||
+           (inputs.runner-profile == 'centerpoint' && github.repository == 'gpdl49/homestacks')) }}
+    runs-on: *ios-runner
+    environment: ios-testflight
+    timeout-minutes: 45
+    steps:
+      - *check-xcode
+      - *checkout
+      - *setup-mise
+      - *generate
+      - *create-workspace
+      - name: Prepare export options and temporary App Store Connect key
+        env:
+          EXPORT_OPTIONS: ${{ inputs.export-options }}
+          RELEASE_DIRECTORY: ${{ steps.workspace.outputs.directory }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          if [[ ! -f "$EXPORT_OPTIONS" || ! "$IOS_DEVELOPMENT_TEAM" =~ ^[A-Z0-9]+$ ||
+                ! "$ASC_KEY_ID" =~ ^[A-Z0-9]+$ || -z "$ASC_ISSUER_ID" || -z "$ASC_KEY_P8" ]]; then
+            echo "::error::Signed release requires export-options, an Apple team and the three ios-testflight secrets."
+            exit 1
+          fi
+          options="$RELEASE_DIRECTORY/ExportOptions.plist"
+          cp -- "$EXPORT_OPTIONS" "$options"
+          for field in destination teamID; do
+            /usr/libexec/PlistBuddy -c "Delete :$field" "$options" 2>/dev/null || true
+          done
+          /usr/libexec/PlistBuddy -c 'Add :destination string export' "$options"
+          /usr/libexec/PlistBuddy -c "Add :teamID string $IOS_DEVELOPMENT_TEAM" "$options"
+          umask 077
+          printf '%s\n' "$ASC_KEY_P8" > "$RELEASE_DIRECTORY/AuthKey_${ASC_KEY_ID}.p8"
+      - name: Archive for distribution
+        env:
+          RELEASE_DIRECTORY: ${{ steps.workspace.outputs.directory }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          export ASC_KEY_PATH="$RELEASE_DIRECTORY/AuthKey_${ASC_KEY_ID}.p8"
+          "./$IOS_RELEASE_DRIVER" archive "$IOS_RELEASE_MODE" "$RELEASE_DIRECTORY/App.xcarchive" "$IOS_BUILD_NUMBER"
+          test -d "$RELEASE_DIRECTORY/App.xcarchive"
+      - name: Export IPA locally
+        env:
+          RELEASE_DIRECTORY: ${{ steps.workspace.outputs.directory }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          export ASC_KEY_PATH="$RELEASE_DIRECTORY/AuthKey_${ASC_KEY_ID}.p8"
+          xcodebuild -exportArchive -archivePath "$RELEASE_DIRECTORY/App.xcarchive" \
+            -exportOptionsPlist "$RELEASE_DIRECTORY/ExportOptions.plist" \
+            -exportPath "$RELEASE_DIRECTORY/Export" -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+      - name: Verify signed IPA and app-specific requirements
+        id: verify
+        env:
+          RELEASE_DIRECTORY: ${{ steps.workspace.outputs.directory }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          shopt -s nullglob
+          ipas=("$RELEASE_DIRECTORY"/Export/*.ipa)
+          if [[ ${#ipas[@]} != 1 ]]; then
+            echo "::error::Expected one exported IPA."
+            exit 1
+          fi
+          ipa=${ipas[0]}
+          unzip -q "$ipa" -d "$RELEASE_DIRECTORY/IPA"
+          app=
+          for candidate in "$RELEASE_DIRECTORY"/IPA/Payload/*.app; do
+            id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$candidate/Info.plist")
+            if [[ "$id" == "$IOS_BUNDLE_ID" ]]; then
+              [[ -z "$app" ]] || { echo "::error::Multiple apps match the expected bundle ID."; exit 1; }
+              app=$candidate
+            fi
+          done
+          [[ -n "$app" ]] || { echo "::error::No app matches the expected bundle ID."; exit 1; }
+          sdk=$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$app/Info.plist")
+          build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")
+          [[ "$sdk" == iphoneos27.2 ]] || { echo "::error::Unexpected app SDK $sdk."; exit 1; }
+          [[ "$build" == "$IOS_BUILD_NUMBER" ]] || { echo "::error::Unexpected app build number $build."; exit 1; }
+          codesign --verify --deep --strict "$app"
+          signature=$(codesign -d --verbose=4 "$app" 2>&1)
+          if ! grep -Fxq "TeamIdentifier=$IOS_DEVELOPMENT_TEAM" <<< "$signature" ||
+             ! grep -Eq '^Authority=(Apple Distribution:|iPhone Distribution:)' <<< "$signature"; then
+            echo "::error::Expected an Apple distribution signature for the configured team."
+            exit 1
+          fi
+
+          export ASC_KEY_PATH="$RELEASE_DIRECTORY/AuthKey_${ASC_KEY_ID}.p8"
+          "./$IOS_RELEASE_DRIVER" verify-ipa "$app"
+          printf 'ipa=%s\n' "$ipa" >> "$GITHUB_OUTPUT"
+      - name: Upload verified IPA to TestFlight
+        if: inputs.mode == 'upload'
+        env:
+          RELEASE_DIRECTORY: ${{ steps.workspace.outputs.directory }}
+          IPA_PATH: ${{ steps.verify.outputs.ipa }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          xcrun altool --upload-package "$IPA_PATH" \
+            --api-key "$ASC_KEY_ID" --api-issuer "$ASC_ISSUER_ID" \
+            --p8-file-path "$RELEASE_DIRECTORY/AuthKey_${ASC_KEY_ID}.p8"
+          echo 'App Store Connect accepted the upload. Apple processing is a separate result.' >> "$GITHUB_STEP_SUMMARY"
+      - *cleanup

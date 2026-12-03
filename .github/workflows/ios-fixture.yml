@@ -1,0 +1,46 @@
+name: iOS workflow fixture
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ios-*.yml
+      - fixtures/ios/**
+      - Package.swift
+      - Sources/**
+      - Tests/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ios-*.yml
+      - fixtures/ios/**
+      - Package.swift
+      - Sources/**
+      - Tests/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fixture-tests:
+    name: Fixture tests
+    uses: ./.github/workflows/ios-checks.yml
+    with:
+      project: fixtures/ios/WorkflowFixture.xcodeproj
+      scheme: WorkflowFixture
+      package-path: .
+      xcodegen-version: '2.46.0'
+      runner-profile: hosted
+
+  fixture-archive:
+    name: Fixture archive
+    uses: ./.github/workflows/ios-release.yml
+    with:
+      project: fixtures/ios/WorkflowFixture.xcodeproj
+      scheme: WorkflowFixture
+      xcodegen-version: '2.46.0'
+      runner-profile: hosted
+      mode: verify-unsigned
+      release-driver: fixtures/ios/release-driver.sh
+      bundle-id: org.example.ios-workflow-fixture
+      build-number: '42'

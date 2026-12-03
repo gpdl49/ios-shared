@@ -1,0 +1,122 @@
+name: Shared iOS checks
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Caller-relative Xcode project path
+        required: true
+        type: string
+      scheme:
+        required: true
+        type: string
+      package-path:
+        description: Caller-relative Swift package path
+        type: string
+      xcodegen-version:
+        description: Exact XcodeGen version, or empty for a checked-in project
+        type: string
+      runner-profile:
+        description: hosted or centerpoint
+        required: true
+        type: string
+      ios-oidc-client-id:
+        description: Override the caller's IOS_OIDC_CLIENT_ID variable
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Test iOS
+    runs-on: ${{ inputs.runner-profile == 'centerpoint' && github.repository == 'gpdl49/homestacks' && 'centerpoint-ios' || 'xcode-27' }}
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      IOS_PROJECT: ${{ inputs.project }}
+      IOS_SCHEME: ${{ inputs.scheme }}
+      IOS_RUNNER_PROFILE: ${{ inputs.runner-profile }}
+      IOS_OIDC_CLIENT_ID: ${{ inputs.ios-oidc-client-id || vars.IOS_OIDC_CLIENT_ID }}
+    steps:
+      - name: Check runner profile and Xcode
+        env:
+          CALLER_REPOSITORY: ${{ github.repository }}
+        run: |
+          if [[ "$IOS_RUNNER_PROFILE" != hosted &&
+                ( "$IOS_RUNNER_PROFILE" != centerpoint || "$CALLER_REPOSITORY" != gpdl49/homestacks ) ]]; then
+            echo "::error::Unsupported runner profile for this repository."
+            exit 1
+          fi
+          xcode_version=$(xcodebuild -version)
+          echo "$xcode_version"
+          [[ "${xcode_version%%$'\n'*}" == 'Xcode 27.2' ]]
+          [[ "$(xcrun --sdk iphoneos --show-sdk-version)" == 27.2 ]]
+          [[ "$(xcrun --sdk iphonesimulator --show-sdk-version)" == 27.2 ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        if: inputs.xcodegen-version != ''
+        with:
+          install: false
+      - name: Test Swift package
+        if: inputs.package-path != ''
+        env:
+          IOS_PACKAGE_PATH: ${{ inputs.package-path }}
+        run: swift test --package-path "$IOS_PACKAGE_PATH"
+      - name: Generate Xcode project
+        if: inputs.xcodegen-version != ''
+        env:
+          XCODEGEN_VERSION: ${{ inputs.xcodegen-version }}
+        run: |
+          [[ "$XCODEGEN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          cd -- "$(dirname -- "$IOS_PROJECT")"
+          mise install "xcodegen@$XCODEGEN_VERSION"
+          mise exec "xcodegen@$XCODEGEN_VERSION" -- xcodegen generate
+      - name: Test iPhone and iPad
+        run: |
+          set -euo pipefail
+          project=$(basename -- "$IOS_PROJECT")
+          cd -- "$(dirname -- "$IOS_PROJECT")"
+          runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-2
+
+          if [[ "$IOS_RUNNER_PROFILE" == centerpoint ]]; then
+            # Fresh Cirrus clones can briefly register a duplicate runtime.
+            ready=false
+            for _attempt in {1..30}; do
+              if xcrun simctl runtime list | awk '
+                /^iOS 27[.]2 [(]24B8117[)]/ {
+                  count++
+                  if (/[(]Ready[)]$/) ready++
+                }
+                END { exit !(count == 1 && ready == 1) }
+              '; then
+                ready=true
+                break
+              fi
+              sleep 4
+            done
+            if [[ "$ready" != true ]]; then
+              xcrun simctl runtime list
+              echo "::error::The standard iOS 27.2 simulator runtime did not settle."
+              exit 1
+            fi
+          fi
+
+          test_device() (
+            local device
+            device=$(xcrun simctl create "iOS CI $GITHUB_RUN_ID $1" "$1" "$runtime")
+            trap 'xcrun simctl shutdown "$device" || true; xcrun simctl delete "$device"' EXIT
+            xcrun simctl bootstatus "$device" -b
+            xcodebuild test -project "$project" -scheme "$IOS_SCHEME" \
+              -destination "platform=iOS Simulator,id=$device" \
+              -derivedDataPath "$RUNNER_TEMP/ios-checks-derived-data" \
+              -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -quiet
+          )
+          test_device 'iPhone 17'
+          test_device 'iPad Pro 13-inch (M5)'

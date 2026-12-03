@@ -1,0 +1,5 @@
+profile: correctness
+self-hosted-runner:
+  labels:
+    - centerpoint-ios
+    - xcode-27
