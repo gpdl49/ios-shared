@@ -22,11 +22,11 @@ The `centerpoint` profile selects `centerpoint-ios` for `gpdl49/homestacks` and
 waits for its standard iOS 27.2 simulator runtime to settle before testing.
 [Centerpoint runner source and setup](https://github.com/gpdl49/homestacks/tree/main/scripts/centerpoint-ios-runner).
 
-Xcode tests run on iPhone 17 and iPad Pro 13-inch (M5) under one job,
-`Test iOS`. On hosted macOS, one Xcode invocation uses both preinstalled iOS
-27.2 destinations and logs build and test progress. The Centerpoint runner
-creates and cleans up fresh simulators after its runtime settles. GitHub
-typically displays called jobs as
+Xcode tests run on iPhone 17 and iPad Pro 13-inch (M5). Hosted macOS runs
+each device in its own job with one fresh simulator, a clean build directory,
+and Xcode's build and test output. The `Test iOS` job reports the combined
+result and runs optional Swift package tests once. On Centerpoint, `Test iOS`
+runs both simulators after its runtime settles. GitHub typically displays called jobs as
 `<caller job name> / <called job name>`. Check the emitted names in the caller's
 first run and coordinate any required-check ruleset changes before cutover.
 
