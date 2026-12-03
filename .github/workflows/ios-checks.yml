@@ -78,34 +78,61 @@ jobs:
           cd -- "$(dirname -- "$IOS_PROJECT")"
           mise install "xcodegen@$XCODEGEN_VERSION"
           mise exec "xcodegen@$XCODEGEN_VERSION" -- xcodegen generate
-      - name: Test iPhone and iPad
+      - name: Test hosted iPhone and iPad
+        id: hosted-tests
+        if: inputs.runner-profile == 'hosted'
+        timeout-minutes: 38
+        run: |
+          project=$(basename -- "$IOS_PROJECT")
+          cd -- "$(dirname -- "$IOS_PROJECT")"
+          # Use the image's devices and one build for both destinations.
+          # Keep Xcode's progress visible through build, install and test.
+          xcrun simctl list devices com.apple.CoreSimulator.SimRuntime.iOS-27-2
+          echo "Starting hosted Xcode tests at $(date -u +%FT%TZ)"
+          start=$SECONDS
+          xcodebuild test -project "$project" -scheme "$IOS_SCHEME" \
+            -destination 'platform=iOS Simulator,name=iPhone 17,OS=27.2' \
+            -destination 'platform=iOS Simulator,name=iPad Pro 13-inch (M5),OS=27.2' \
+            -destination-timeout 60 \
+            -derivedDataPath "$RUNNER_TEMP/ios-checks-derived-data" \
+            -resultBundlePath "$RUNNER_TEMP/ios-checks.xcresult" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO
+          echo "Hosted Xcode tests completed in $((SECONDS - start))s"
+      - name: Diagnose hosted Xcode failure
+        if: failure() && steps.hosted-tests.conclusion == 'failure'
+        timeout-minutes: 2
+        run: |
+          xcrun simctl list devices booted
+          if [[ -d "$RUNNER_TEMP/ios-checks.xcresult" ]]; then
+            xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/ios-checks.xcresult" || true
+          fi
+      - name: Test Centerpoint iPhone and iPad
+        if: inputs.runner-profile == 'centerpoint'
         run: |
           set -euo pipefail
           project=$(basename -- "$IOS_PROJECT")
           cd -- "$(dirname -- "$IOS_PROJECT")"
           runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-2
 
-          if [[ "$IOS_RUNNER_PROFILE" == centerpoint ]]; then
-            # Fresh Cirrus clones can briefly register a duplicate runtime.
-            ready=false
-            for _attempt in {1..30}; do
-              if xcrun simctl runtime list | awk '
-                /^iOS 27[.]2 [(]24B8117[)]/ {
-                  count++
-                  if (/[(]Ready[)]$/) ready++
-                }
-                END { exit !(count == 1 && ready == 1) }
-              '; then
-                ready=true
-                break
-              fi
-              sleep 4
-            done
-            if [[ "$ready" != true ]]; then
-              xcrun simctl runtime list
-              echo "::error::The standard iOS 27.2 simulator runtime did not settle."
-              exit 1
+          # Fresh Cirrus clones can briefly register a duplicate runtime.
+          ready=false
+          for _attempt in {1..30}; do
+            if xcrun simctl runtime list | awk '
+              /^iOS 27[.]2 [(]24B8117[)]/ {
+                count++
+                if (/[(]Ready[)]$/) ready++
+              }
+              END { exit !(count == 1 && ready == 1) }
+            '; then
+              ready=true
+              break
             fi
+            sleep 4
+          done
+          if [[ "$ready" != true ]]; then
+            xcrun simctl runtime list
+            echo "::error::The standard iOS 27.2 simulator runtime did not settle."
+            exit 1
           fi
 
           test_device() (

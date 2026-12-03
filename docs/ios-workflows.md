@@ -23,7 +23,10 @@ waits for its standard iOS 27.2 simulator runtime to settle before testing.
 [Centerpoint runner source and setup](https://github.com/gpdl49/homestacks/tree/main/scripts/centerpoint-ios-runner).
 
 Xcode tests run on iPhone 17 and iPad Pro 13-inch (M5) under one job,
-`Test iOS`. GitHub typically displays called jobs as
+`Test iOS`. On hosted macOS, one Xcode invocation uses both preinstalled iOS
+27.2 destinations and logs build and test progress. The Centerpoint runner
+creates and cleans up fresh simulators after its runtime settles. GitHub
+typically displays called jobs as
 `<caller job name> / <called job name>`. Check the emitted names in the caller's
 first run and coordinate any required-check ruleset changes before cutover.
 
