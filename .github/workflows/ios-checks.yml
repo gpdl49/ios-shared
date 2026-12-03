@@ -31,19 +31,24 @@ defaults:
   run:
     shell: bash
 
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  IOS_PROJECT: ${{ inputs.project }}
+  IOS_SCHEME: ${{ inputs.scheme }}
+  IOS_RUNNER_PROFILE: ${{ inputs.runner-profile }}
+  IOS_OIDC_CLIENT_ID: ${{ inputs.ios-oidc-client-id || vars.IOS_OIDC_CLIENT_ID }}
+
 jobs:
-  test:
-    name: Test iOS
-    runs-on: ${{ inputs.runner-profile == 'centerpoint' && github.repository == 'gpdl49/homestacks' && 'centerpoint-ios' || 'xcode-27' }}
+  hosted_iphone:
+    name: Hosted iOS (iPhone 17)
+    if: inputs.runner-profile == 'hosted'
+    runs-on: xcode-27
     timeout-minutes: 45
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-      IOS_PROJECT: ${{ inputs.project }}
-      IOS_SCHEME: ${{ inputs.scheme }}
-      IOS_RUNNER_PROFILE: ${{ inputs.runner-profile }}
-      IOS_OIDC_CLIENT_ID: ${{ inputs.ios-oidc-client-id || vars.IOS_OIDC_CLIENT_ID }}
-    steps:
-      - name: Check runner profile and Xcode
+      SIMULATOR_MODEL: iPhone 17
+    steps: &hosted-device-steps
+      - &check-xcode
+        name: Check runner profile and Xcode
         env:
           CALLER_REPOSITORY: ${{ github.repository }}
         run: |
@@ -57,20 +62,19 @@ jobs:
           [[ "${xcode_version%%$'\n'*}" == 'Xcode 27.2' ]]
           [[ "$(xcrun --sdk iphoneos --show-sdk-version)" == 27.2 ]]
           [[ "$(xcrun --sdk iphonesimulator --show-sdk-version)" == 27.2 ]]
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.runner-profile == 'centerpoint' || github.job != 'test' || inputs.package-path != ''
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        if: inputs.xcodegen-version != ''
+      - &setup-mise
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        if: inputs.xcodegen-version != '' && (inputs.runner-profile == 'centerpoint' || github.job != 'test')
         with:
           install: false
-      - name: Test Swift package
-        if: inputs.package-path != ''
-        env:
-          IOS_PACKAGE_PATH: ${{ inputs.package-path }}
-        run: swift test --package-path "$IOS_PACKAGE_PATH"
-      - name: Generate Xcode project
-        if: inputs.xcodegen-version != ''
+      - &generate
+        name: Generate Xcode project
+        if: inputs.xcodegen-version != '' && (inputs.runner-profile == 'centerpoint' || github.job != 'test')
         env:
           XCODEGEN_VERSION: ${{ inputs.xcodegen-version }}
         run: |
@@ -78,34 +82,101 @@ jobs:
           cd -- "$(dirname -- "$IOS_PROJECT")"
           mise install "xcodegen@$XCODEGEN_VERSION"
           mise exec "xcodegen@$XCODEGEN_VERSION" -- xcodegen generate
-      - name: Test iPhone and iPad
+      - name: Create and boot hosted simulator
+        id: simulator
+        timeout-minutes: 5
+        run: |
+          runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-2
+          device=$(xcrun simctl create "iOS CI $GITHUB_RUN_ID $SIMULATOR_MODEL" "$SIMULATOR_MODEL" "$runtime")
+          printf 'device=%s\n' "$device" >> "$GITHUB_OUTPUT"
+          echo "Booting $SIMULATOR_MODEL ($device) at $(date -u +%FT%TZ)"
+          xcrun simctl bootstatus "$device" -b
+      - name: Test hosted simulator
+        id: hosted-tests
+        timeout-minutes: 34
+        env:
+          SIMULATOR_ID: ${{ steps.simulator.outputs.device }}
+        run: |
+          project=$(basename -- "$IOS_PROJECT")
+          cd -- "$(dirname -- "$IOS_PROJECT")"
+          echo "Starting hosted Xcode tests at $(date -u +%FT%TZ)"
+          start=$SECONDS
+          xcodebuild test -project "$project" -scheme "$IOS_SCHEME" \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -destination-timeout 60 \
+            -derivedDataPath "$RUNNER_TEMP/ios-checks-derived-data" \
+            -resultBundlePath "$RUNNER_TEMP/ios-checks.xcresult" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO
+          echo "Hosted Xcode tests completed in $((SECONDS - start))s"
+      - name: Diagnose hosted simulator failure
+        if: failure() && (steps.simulator.conclusion == 'failure' || steps.hosted-tests.conclusion == 'failure')
+        timeout-minutes: 2
+        run: |
+          xcrun simctl list devices booted
+          if [[ -d "$RUNNER_TEMP/ios-checks.xcresult" ]]; then
+            xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/ios-checks.xcresult" || true
+          fi
+      - name: Remove hosted simulator
+        if: always() && steps.simulator.outputs.device != ''
+        timeout-minutes: 2
+        env:
+          SIMULATOR_ID: ${{ steps.simulator.outputs.device }}
+        run: |
+          xcrun simctl shutdown "$SIMULATOR_ID" || true
+          xcrun simctl delete "$SIMULATOR_ID"
+
+  hosted_ipad:
+    name: Hosted iOS (iPad Pro 13-inch (M5))
+    if: inputs.runner-profile == 'hosted'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      SIMULATOR_MODEL: iPad Pro 13-inch (M5)
+    steps: *hosted-device-steps
+
+  test:
+    name: Test iOS
+    needs: [hosted_iphone, hosted_ipad]
+    if: ${{ !cancelled() }}
+    runs-on: ${{ inputs.runner-profile == 'centerpoint' && github.repository == 'gpdl49/homestacks' && 'centerpoint-ios' || 'xcode-27' }}
+    timeout-minutes: 45
+    steps:
+      - *check-xcode
+      - *checkout
+      - *setup-mise
+      - name: Test Swift package
+        if: inputs.package-path != ''
+        env:
+          IOS_PACKAGE_PATH: ${{ inputs.package-path }}
+        run: swift test --package-path "$IOS_PACKAGE_PATH"
+      - *generate
+      - name: Test Centerpoint iPhone and iPad
+        if: inputs.runner-profile == 'centerpoint'
         run: |
           set -euo pipefail
           project=$(basename -- "$IOS_PROJECT")
           cd -- "$(dirname -- "$IOS_PROJECT")"
           runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-2
 
-          if [[ "$IOS_RUNNER_PROFILE" == centerpoint ]]; then
-            # Fresh Cirrus clones can briefly register a duplicate runtime.
-            ready=false
-            for _attempt in {1..30}; do
-              if xcrun simctl runtime list | awk '
-                /^iOS 27[.]2 [(]24B8117[)]/ {
-                  count++
-                  if (/[(]Ready[)]$/) ready++
-                }
-                END { exit !(count == 1 && ready == 1) }
-              '; then
-                ready=true
-                break
-              fi
-              sleep 4
-            done
-            if [[ "$ready" != true ]]; then
-              xcrun simctl runtime list
-              echo "::error::The standard iOS 27.2 simulator runtime did not settle."
-              exit 1
+          # Fresh Cirrus clones can briefly register a duplicate runtime.
+          ready=false
+          for _attempt in {1..30}; do
+            if xcrun simctl runtime list | awk '
+              /^iOS 27[.]2 [(]24B8117[)]/ {
+                count++
+                if (/[(]Ready[)]$/) ready++
+              }
+              END { exit !(count == 1 && ready == 1) }
+            '; then
+              ready=true
+              break
             fi
+            sleep 4
+          done
+          if [[ "$ready" != true ]]; then
+            xcrun simctl runtime list
+            echo "::error::The standard iOS 27.2 simulator runtime did not settle."
+            exit 1
           fi
 
           test_device() (
@@ -120,3 +191,13 @@ jobs:
           )
           test_device 'iPhone 17'
           test_device 'iPad Pro 13-inch (M5)'
+      - name: Require both hosted simulator results
+        if: inputs.runner-profile == 'hosted'
+        env:
+          IPHONE_RESULT: ${{ needs.hosted_iphone.result }}
+          IPAD_RESULT: ${{ needs.hosted_ipad.result }}
+        run: |
+          if [[ "$IPHONE_RESULT" != success || "$IPAD_RESULT" != success ]]; then
+            echo "::error::Hosted simulator checks ended with iPhone=$IPHONE_RESULT and iPad=$IPAD_RESULT."
+            exit 1
+          fi
