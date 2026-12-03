@@ -39,16 +39,14 @@ env:
   IOS_OIDC_CLIENT_ID: ${{ inputs.ios-oidc-client-id || vars.IOS_OIDC_CLIENT_ID }}
 
 jobs:
-  hosted:
-    name: Hosted iOS (${{ matrix.device }})
+  hosted_iphone:
+    name: Hosted iOS (iPhone 17)
     if: inputs.runner-profile == 'hosted'
     runs-on: xcode-27
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        device: ['iPhone 17', 'iPad Pro 13-inch (M5)']
-    steps:
+    env:
+      SIMULATOR_MODEL: iPhone 17
+    steps: &hosted-device-steps
       - &check-xcode
         name: Check runner profile and Xcode
         env:
@@ -66,17 +64,17 @@ jobs:
           [[ "$(xcrun --sdk iphonesimulator --show-sdk-version)" == 27.2 ]]
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.runner-profile == 'centerpoint' || github.job == 'hosted' || inputs.package-path != ''
+        if: inputs.runner-profile == 'centerpoint' || github.job != 'test' || inputs.package-path != ''
         with:
           persist-credentials: false
       - &setup-mise
         uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        if: inputs.xcodegen-version != '' && (inputs.runner-profile == 'centerpoint' || github.job == 'hosted')
+        if: inputs.xcodegen-version != '' && (inputs.runner-profile == 'centerpoint' || github.job != 'test')
         with:
           install: false
       - &generate
         name: Generate Xcode project
-        if: inputs.xcodegen-version != '' && (inputs.runner-profile == 'centerpoint' || github.job == 'hosted')
+        if: inputs.xcodegen-version != '' && (inputs.runner-profile == 'centerpoint' || github.job != 'test')
         env:
           XCODEGEN_VERSION: ${{ inputs.xcodegen-version }}
         run: |
@@ -87,8 +85,6 @@ jobs:
       - name: Create and boot hosted simulator
         id: simulator
         timeout-minutes: 5
-        env:
-          SIMULATOR_MODEL: ${{ matrix.device }}
         run: |
           runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-2
           device=$(xcrun simctl create "iOS CI $GITHUB_RUN_ID $SIMULATOR_MODEL" "$SIMULATOR_MODEL" "$runtime")
@@ -129,9 +125,18 @@ jobs:
           xcrun simctl shutdown "$SIMULATOR_ID" || true
           xcrun simctl delete "$SIMULATOR_ID"
 
+  hosted_ipad:
+    name: Hosted iOS (iPad Pro 13-inch (M5))
+    if: inputs.runner-profile == 'hosted'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      SIMULATOR_MODEL: iPad Pro 13-inch (M5)
+    steps: *hosted-device-steps
+
   test:
     name: Test iOS
-    needs: hosted
+    needs: [hosted_iphone, hosted_ipad]
     if: ${{ !cancelled() }}
     runs-on: ${{ inputs.runner-profile == 'centerpoint' && github.repository == 'gpdl49/homestacks' && 'centerpoint-ios' || 'xcode-27' }}
     timeout-minutes: 45
@@ -189,9 +194,10 @@ jobs:
       - name: Require both hosted simulator results
         if: inputs.runner-profile == 'hosted'
         env:
-          HOSTED_RESULT: ${{ needs.hosted.result }}
+          IPHONE_RESULT: ${{ needs.hosted_iphone.result }}
+          IPAD_RESULT: ${{ needs.hosted_ipad.result }}
         run: |
-          if [[ "$HOSTED_RESULT" != success ]]; then
-            echo "::error::Hosted simulator checks ended with $HOSTED_RESULT."
+          if [[ "$IPHONE_RESULT" != success || "$IPAD_RESULT" != success ]]; then
+            echo "::error::Hosted simulator checks ended with iPhone=$IPHONE_RESULT and iPad=$IPAD_RESULT."
             exit 1
           fi
