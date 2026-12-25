@@ -24,8 +24,9 @@ waits for its standard iOS 27.2 simulator runtime to settle before testing.
 
 Xcode tests run on iPhone 17 and iPad Pro 13-inch (M5). Hosted macOS runs
 each device in its own job with one fresh simulator, a clean build directory,
-and Xcode's build and test output. The `Test iOS` job reports the combined
-result and runs optional Swift package tests once. On Centerpoint, `Test iOS`
+and Xcode's build and test output. The hosted `Test iOS` job requires both
+simulators to pass. It runs on `ubuntu-latest` unless `package-path` is set,
+in which case it runs the package tests once on `xcode-27`. On Centerpoint, `Test iOS`
 runs both simulators after its runtime settles. GitHub typically displays called jobs as
 `<caller job name> / <called job name>`. Check the emitted names in the caller's
 first run and coordinate any required-check ruleset changes before cutover.
