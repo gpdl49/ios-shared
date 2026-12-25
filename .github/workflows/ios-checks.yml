@@ -49,6 +49,7 @@ jobs:
     steps: &hosted-device-steps
       - &check-xcode
         name: Check runner profile and Xcode
+        if: github.job != 'test' || inputs.runner-profile != 'hosted' || inputs.package-path != ''
         env:
           CALLER_REPOSITORY: ${{ github.repository }}
         run: |
@@ -138,7 +139,10 @@ jobs:
     name: Test iOS
     needs: [hosted_iphone, hosted_ipad]
     if: ${{ !cancelled() }}
-    runs-on: ${{ inputs.runner-profile == 'centerpoint' && github.repository == 'gpdl49/homestacks' && 'centerpoint-ios' || 'xcode-27' }}
+    runs-on: >-
+      ${{ inputs.runner-profile == 'centerpoint' && github.repository == 'gpdl49/homestacks' && 'centerpoint-ios'
+          || inputs.runner-profile == 'hosted' && inputs.package-path == '' && 'ubuntu-latest'
+          || 'xcode-27' }}
     timeout-minutes: 45
     steps:
       - *check-xcode
